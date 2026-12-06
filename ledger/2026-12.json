@@ -1,6 +1,6 @@
 {
 "corrections":[{"at":"2026-12-03T13:10:03Z","delta":-11.0,"owner":"pbkimdev","provider":"github","source":"github_org"},{"at":"2026-12-04T08:17:43Z","delta":-15.0,"owner":"pbkimdev","provider":"github","source":"github_org"},{"at":"2026-12-05T07:07:08Z","delta":-176.0,"owner":"pbkimdev","provider":"github","source":"github_org"},{"at":"2026-12-06T03:32:49Z","delta":-181.0,"owner":"pbkimdev","provider":"github","source":"github_org"}],
-"cursor":"2026-12-06T12:37:45Z",
+"cursor":"2026-12-06T20:55:21Z",
 "drift_alert_until":"2026-12-07T03:32:49Z",
 "month":"2026-12",
 "reconciled_on":"2026-12-06",
@@ -97,6 +97,8 @@
 {"completed_at":"2026-12-05T15:07:00Z","conclusion":"success","created_at":"2026-12-05T15:03:33Z","event":"push","family":"linux","infra":false,"key":"47533982606:1:145717198079","labels":["blacksmith-4vcpu-ubuntu-2404"],"latency_s":5.0,"name":"build","native":8.0,"normalized":8.0,"private":true,"provider":"blacksmith","repo":"pbkimdev/curation","routed":false,"started_at":"2026-12-05T15:03:38Z","work":"none"},
 {"completed_at":"2026-12-05T22:55:56Z","conclusion":"success","created_at":"2026-12-05T22:54:37Z","event":"push","family":"linux","infra":false,"key":"47579504212:1:145860472295","labels":["self-hosted","cabana-archbox"],"latency_s":22.0,"name":"cms","native":1.0,"normalized":1.0,"private":true,"provider":"github","repo":"pbkimdev/curation","routed":false,"started_at":"2026-12-05T22:54:59Z","work":"none"},
 {"completed_at":"2026-12-05T22:57:42Z","conclusion":"success","created_at":"2026-12-05T22:54:37Z","event":"push","family":"linux","infra":false,"key":"47579504212:1:145860472564","labels":["self-hosted","cabana-archbox"],"latency_s":23.0,"name":"build","native":3.0,"normalized":3.0,"private":true,"provider":"github","repo":"pbkimdev/curation","routed":false,"started_at":"2026-12-05T22:55:00Z","work":"none"},
-{"completed_at":"2026-12-06T11:50:58Z","conclusion":"success","created_at":"2026-12-06T11:50:53Z","event":"schedule","family":"linux","infra":false,"key":"47645980617:1:146070897735","labels":["ubuntu-22.04"],"latency_s":1.0,"name":"probe","native":1.0,"normalized":2.0,"private":true,"provider":"github","repo":"pbkimdev/runtime-scheduler-lab-private","routed":false,"started_at":"2026-12-06T11:50:54Z","work":"none"}
+{"completed_at":"2026-12-06T11:50:58Z","conclusion":"success","created_at":"2026-12-06T11:50:53Z","event":"schedule","family":"linux","infra":false,"key":"47645980617:1:146070897735","labels":["ubuntu-22.04"],"latency_s":1.0,"name":"probe","native":1.0,"normalized":2.0,"private":true,"provider":"github","repo":"pbkimdev/runtime-scheduler-lab-private","routed":false,"started_at":"2026-12-06T11:50:54Z","work":"none"},
+{"completed_at":"2026-12-06T15:04:22Z","conclusion":"success","created_at":"2026-12-06T15:03:52Z","event":"push","family":"linux","infra":false,"key":"47664584152:1:146129536887","labels":["blacksmith-4vcpu-ubuntu-2404"],"latency_s":6.0,"name":"cms","native":2.0,"normalized":2.0,"private":true,"provider":"blacksmith","repo":"pbkimdev/curation","routed":false,"started_at":"2026-12-06T15:03:58Z","work":"none"},
+{"completed_at":"2026-12-06T15:06:49Z","conclusion":"success","created_at":"2026-12-06T15:03:52Z","event":"push","family":"linux","infra":false,"key":"47664584152:1:146129537006","labels":["blacksmith-4vcpu-ubuntu-2404"],"latency_s":6.0,"name":"build","native":6.0,"normalized":6.0,"private":true,"provider":"blacksmith","repo":"pbkimdev/curation","routed":false,"started_at":"2026-12-06T15:03:58Z","work":"none"}
 ]
 }
