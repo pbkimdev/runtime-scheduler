@@ -121,6 +121,7 @@ def test_worked_example_budgets_reach_the_state(plan_policy):
     assert state["budgets"]["blacksmith"]["cap"] == pytest.approx(1220.0, abs=0.1)
     assert state["expires_at"] == "2026-09-11T18:45:00Z"
     assert state["cursor"] == "2026-09-11T18:00:00Z"
+    assert state["jobs_added"] == 0
 
 
 def test_a_non_live_provider_never_lands_in_a_route(policy):
@@ -148,9 +149,16 @@ def test_a_non_live_provider_never_lands_in_a_route(policy):
 
 
 def test_a_half_open_provider_is_never_route_one(plan_policy):
+    closed = facts_for(
+        plan_policy, records=linux_units(100, 100, 0), used={}, peak30={}
+    )
+    assert (
+        allocate(NOW, plan_policy, closed).families["linux"].routes[0]
+        == "archbox-linux-x64"
+    )
     facts = facts_for(
         plan_policy,
-        records=linux_units(0, 0, 3000),  # archbox has by far the worst deficit
+        records=linux_units(100, 100, 0),
         used={},
         peak30={},
         circuits={"archbox": el.HALF_OPEN},
@@ -200,10 +208,7 @@ def test_pacing_exceeded_status_when_nothing_is_primary_eligible(plan_policy):
     )
     linux = allocate(NOW, plan_policy, facts).families["linux"]
     assert linux.status == "pacing_exceeded"
-    assert linux.routes[0] in (
-        "ubuntu-latest",
-        "blacksmith-4vcpu-ubuntu-2404",
-    )
+    assert linux.routes[0] == "blacksmith-4vcpu-ubuntu-2404"
 
 
 def test_no_eligible_runtime_resets_to_the_default(plan_policy):
@@ -220,4 +225,67 @@ def test_no_eligible_runtime_resets_to_the_default(plan_policy):
         "ubuntu-latest",
         "ubuntu-latest",
         "ubuntu-latest",
+    )
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("providers", "live", "false"),
+        ("providers", "hosted", "true"),
+        ("families", "capable", []),
+        ("families", "capable", ["github", "github"]),
+        ("families", "route_slots", 2),
+        ("families", "route_slots", 3.5),
+    ],
+)
+def test_invalid_policy_fails_before_routing(section, key, value):
+    from scheduler.policy import PolicyError, parse_policy
+    from tests.conftest import _raw_policy
+
+    raw = _raw_policy()
+    raw[section]["github" if section == "providers" else "linux"][key] = value
+    with pytest.raises(PolicyError):
+        parse_policy(raw)
+
+
+def test_half_open_is_only_a_fallback_when_no_primary_remains(plan_policy):
+    facts = facts_for(
+        plan_policy,
+        records=linux_units(100, 100, 0),
+        used={"github": 1800, "blacksmith": 2400},
+        peak30={"github": 60, "blacksmith": 60},
+        circuits={"archbox": el.HALF_OPEN},
+    )
+    linux = allocate(NOW, plan_policy, facts).families["linux"]
+    assert linux.routes[:2] == ("ubuntu-latest", "archbox-linux-x64")
+    assert linux.status == "no_eligible_runtime"
+
+
+def test_stale_hosts_cannot_be_promoted_as_paced(plan_policy):
+    facts = facts_for(
+        plan_policy, records=[], used={}, peak30={}, idle_archbox=0, staleness="stale"
+    )
+    result = allocate(NOW, plan_policy, facts).families["linux"]
+    assert result.status == "no_eligible_runtime"
+    assert result.routes[0] == plan_policy.families["linux"].default_label
+
+
+def test_stale_default_does_not_displace_alternate(plan_policy):
+    facts = facts_for(
+        plan_policy,
+        records=linux_units(0, 100, 0),
+        used={},
+        peak30={},
+        idle_archbox=0,
+        staleness="stale",
+    )
+    result = allocate(NOW, plan_policy, facts).families["windows"]
+    assert result.routes == (
+        "windows-latest",
+        plan_policy.families["windows"].labels["blacksmith"],
+    )
+    assert allocate(NOW, plan_policy, facts).families["linux"].routes[:2] == (
+        "ubuntu-latest",
+        "blacksmith-4vcpu-ubuntu-2404",
     )

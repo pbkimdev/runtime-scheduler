@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from .github import GitHubClient
 
@@ -21,15 +22,16 @@ PROBE_WORKFLOW = "contract-probe.yml"
 # job name -> expected conclusion
 EXPECTED = {
     "a": "failure",
+    "b": "failure",
+    "c": "success",
     "guard_a": "skipped",
     "witness_a": "success",
     "witness_b": "success",
 }
 
 MESSAGE = (
-    "GitHub changed the undocumented E4a behavior: job outputs no longer "
-    "survive a failed job as observed at Gate 0. The fallback chain in "
-    "linux.yml, windows.yml and macos.yml rests on it. See run {url}"
+    "The E4a contract probe returned unexpected job conclusions. Check the "
+    "probe controls and whether outputs survived a failed job. See run {url}"
 )
 
 
@@ -45,11 +47,13 @@ class ContractResult:
 
 
 def _find_run(
-    client: GitHubClient, owner: str, repo: str, after: datetime
+    client: GitHubClient, owner: str, repo: str, dispatch_id: str
 ) -> dict | None:
     for run in client.list_workflow_runs(owner, repo, PROBE_WORKFLOW):
-        created = datetime.fromisoformat(run["created_at"]).astimezone(UTC)
-        if run.get("event") == "workflow_dispatch" and created >= after:
+        if (
+            run.get("event") == "workflow_dispatch"
+            and run.get("display_title") == f"E4a probe {dispatch_id}"
+        ):
             return run
     return None
 
@@ -65,13 +69,18 @@ def check(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     sleep: Callable[[float], None] = time.sleep,
 ) -> ContractResult:
-    started = now() - timedelta(seconds=30)
-    client.dispatch_workflow(owner, repo, PROBE_WORKFLOW, ref)
+    dispatch_id = uuid4().hex
+    client.dispatch_workflow(
+        owner, repo, PROBE_WORKFLOW, ref, inputs={"dispatch_id": dispatch_id}
+    )
 
     deadline = now() + timedelta(seconds=timeout_s)
     run = None
     while now() < deadline:
-        run = _find_run(client, owner, repo, started)
+        if run is None:
+            run = _find_run(client, owner, repo, dispatch_id)
+        else:
+            run = client.get_run(owner, repo, int(run["id"])) or run
         if run is not None and run.get("status") == "completed":
             break
         sleep(poll_s)

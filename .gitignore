@@ -5,3 +5,5 @@ __pycache__/
 .ruff_cache/
 dist/
 decision.json
+/ledger/*.json
+/tests/fixtures/mantra-jobs.json

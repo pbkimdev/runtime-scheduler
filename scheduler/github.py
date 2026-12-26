@@ -1,8 +1,6 @@
 """A minimal GitHub REST client on urllib. No runtime dependencies.
 
-Every call's outcome is recorded on the client so facts.py can count read
-failures per provider without threading a result object through the call
-sites.
+The client records request outcomes for diagnostics.
 """
 
 from __future__ import annotations
@@ -12,7 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +25,44 @@ class GitHubError(Exception):
         self.status = status
         self.url = url
         self.body = body
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(url)
+    default_ports = {"https": 443, "http": 80}
+    if (
+        parts.scheme not in default_ports
+        or not parts.hostname
+        or parts.username is not None
+    ):
+        raise ValueError("expected an HTTP API URL without userinfo")
+    port = parts.port
+    return (
+        parts.scheme,
+        parts.hostname,
+        default_ports[parts.scheme] if port is None else port,
+    )
+
+
+def _require_api_origin(api_url: str, url: str) -> None:
+    try:
+        same_origin = _origin(api_url) == _origin(url)
+    except ValueError:
+        same_origin = False
+    if not same_origin:
+        raise GitHubError(
+            None, api_url, "request URL is outside the configured API origin"
+        )
+
+
+class _APIRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, api_url: str) -> None:
+        super().__init__()
+        self.api_url = api_url
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_api_origin(self.api_url, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 @dataclass
@@ -52,8 +88,14 @@ class GitHubClient:
     def _open(
         self, request: urllib.request.Request
     ) -> tuple[int, dict[str, str], bytes]:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        opener = urllib.request.build_opener(_APIRedirectHandler(self.api_url))
+        with opener.open(request, timeout=60) as response:
             return response.status, dict(response.headers), response.read()
+
+    def _api_url(self, path: str) -> str:
+        if path.startswith("/") and not path.startswith("//"):
+            return f"{self.api_url.rstrip('/')}{path}"
+        return urllib.parse.urljoin(f"{self.api_url.rstrip('/')}/", path)
 
     def _request(
         self,
@@ -63,7 +105,8 @@ class GitHubClient:
         *,
         record: bool = True,
     ) -> tuple[int, dict[str, str], Any]:
-        url = path if path.startswith("http") else f"{self.api_url}{path}"
+        url = self._api_url(path)
+        _require_api_origin(self.api_url, url)
         payload = None if body is None else json.dumps(body).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -126,7 +169,10 @@ class GitHubClient:
                 break
             page = parsed if key is None else parsed.get(key, [])
             items.extend(page)
-            next_path = _next_link(headers.get("Link", ""))
+            link = _next_link(headers.get("Link", ""))
+            next_path = (
+                urllib.parse.urljoin(self._api_url(next_path), link) if link else None
+            )
         return items
 
     # ---- reads ---------------------------------------------------------
@@ -197,11 +243,22 @@ class GitHubClient:
 
     # ---- workflow dispatch, for the contract check ----------------------
 
-    def dispatch_workflow(self, owner: str, repo: str, workflow: str, ref: str) -> None:
+    def dispatch_workflow(
+        self,
+        owner: str,
+        repo: str,
+        workflow: str,
+        ref: str,
+        *,
+        inputs: Mapping[str, str] | None = None,
+    ) -> None:
+        body: dict[str, Any] = {"ref": ref}
+        if inputs is not None:
+            body["inputs"] = dict(inputs)
         self._request(
             "POST",
             f"/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches",
-            {"ref": ref},
+            body,
         )
 
     def list_workflow_runs(

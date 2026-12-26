@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from scheduler import ledger as led
-from tests.conftest import at, ledger_with, load_fixture, make_record
+from tests.conftest import at, ledger_with, make_record
 
 
 def run(**overrides) -> dict:
@@ -319,29 +321,68 @@ def test_round_trips_through_the_file(tmp_path):
     ledger.reconciled_on = "2026-09-11"
     path = ledger.write(tmp_path)
     # One job per line keeps the daily commit diff to the jobs that arrived.
-    assert path.read_text().count("\n") >= 4
+    lines = path.read_text().split('"jobs":[\n', 1)[1].split("\n]", 1)[0].splitlines()
+    assert [json.loads(line.removesuffix(","))["key"] for line in lines] == ["a", "b"]
     reloaded = led.MonthLedger.load(tmp_path, "2026-09", at("2026-09-01T00:00:00Z"))
     assert reloaded.cursor == ledger.cursor
     assert reloaded.reconciled_on == "2026-09-11"
-    assert set(reloaded.jobs) == {"a", "b"}
+    assert reloaded.jobs == ledger.jobs
 
 
-def test_a_real_jobs_payload_parses(policy):
-    payload = load_fixture("mantra-jobs.json")
-    records = [
-        led.build_record(
-            job=entry,
-            run=run(id=33306238235, repository={"full_name": "pbkimdev/mantra"}),
-            repo_full_name="pbkimdev/mantra",
-            private=True,
-            policy=policy,
-        )
-        for entry in payload["jobs"]
-    ]
-    assert [r.provider for r in records] == ["blacksmith", "blacksmith"]
-    assert [r.family for r in records] == ["linux", "linux"]
-    # blacksmith-8vcpu-ubuntu-2404 is rate 4; the verify job ran 48 seconds,
-    # which rounds to one minute.
-    assert records[0].native == 4.0
-    assert records[0].routed is False  # mantra does not call the scheduler yet
-    assert records[0].latency_s == 7.0
+def test_blacksmith_job_rounds_and_attributes_queue_delay(policy):
+    record = led.build_record(
+        job=job(
+            name="verify",
+            labels=["blacksmith-8vcpu-ubuntu-2404"],
+            created_at="2026-09-11T17:00:03Z",
+            completed_at="2026-09-11T17:00:58Z",
+        ),
+        run=run(),
+        repo_full_name=f"{policy.repos.org}/example",
+        private=True,
+        policy=policy,
+    )
+    assert record.provider == "blacksmith"
+    assert record.family == "linux"
+    assert record.native == 4
+    assert record.routed is False
+    assert record.latency_s == 7
+
+
+def test_private_personal_jobs_cannot_use_org_routes(policy):
+    record = led.build_record(
+        job=job(),
+        run=run(),
+        repo_full_name="other/example",
+        private=True,
+        policy=policy,
+    )
+    assert not record.routed
+
+
+def test_cost_uses_runner_label_and_case_insensitive_owner(policy):
+    record = led.build_record(
+        job=job(labels=["self-hosted", "blacksmith-4vcpu-ubuntu-2404"]),
+        run=run(),
+        repo_full_name="PBKimDev/test",
+        private=True,
+        policy=policy,
+    )
+    assert record.native == record.normalized == 4
+    ledger = ledger_with([record], cursor=at("2026-09-11T18:00:00Z"))
+    ledger.corrections = [{"provider": "blacksmith", "owner": "PBKIMDEV", "delta": 1}]
+    assert ledger.native_used("blacksmith", owner="pbkimdev") == 5
+    assert ledger.native_used("blacksmith", owner="other") == 0
+
+
+def test_month_never_redirects_a_write(tmp_path):
+    path = tmp_path / "2026-09.json"
+    path.write_text('{"month":"2026-10"}')
+    with pytest.raises(ValueError):
+        led.MonthLedger.load(tmp_path, "2026-09", at("2026-09-01T00:00:00Z"))
+    with pytest.raises(ValueError):
+        led.MonthLedger(month="../unsafe", cursor="").write(tmp_path / "inside")
+    (tmp_path / "2026-10.json").symlink_to(path)
+    with pytest.raises(ValueError):
+        led.MonthLedger(month="2026-10", cursor="").write(tmp_path)
+    assert path.read_text() == '{"month":"2026-10"}'

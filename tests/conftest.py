@@ -10,7 +10,6 @@ from scheduler.ledger import JobRecord, MonthLedger, format_ts
 from scheduler.policy import parse_policy
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _raw_policy() -> dict:
@@ -69,9 +68,3 @@ def ledger_with(records, cursor: datetime, month: str = "2026-09") -> MonthLedge
     for record in records:
         ledger.jobs[record.key] = record
     return ledger
-
-
-def load_fixture(name: str) -> dict:
-    import json
-
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))

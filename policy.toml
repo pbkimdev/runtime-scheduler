@@ -86,7 +86,7 @@ commit_heartbeat_minutes = 60
 # arriving every 15 minutes. Left in, each tick would see the previous
 # tick's allocate job, report "jobs", and force a ledger commit, which is
 # exactly what commit_heartbeat_minutes exists to avoid.
-exclude_repos = ["pbkimdev/runtime-scheduler"]
+exclude_repos = ["pbkimdev/runtime-scheduler", "pbkimdev/runtime-scheduler-ledger"]
 
 [watchdog]
 # The watchdog resets routes when RUNTIME_STATE.expires_at is more than this

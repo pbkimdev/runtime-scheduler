@@ -86,32 +86,26 @@ def circuit_state(
     `open_epochs`, half-open for the epoch after that, and reopens if any
     infrastructure failure landed after the trip.
     """
-    trip = _trip_time(infra_times, policy)
-    if trip is None:
-        return CLOSED
-
-    open_duration = timedelta(minutes=policy.circuit.open_epochs * policy.epoch_minutes)
-    age = now - trip
-    if age < open_duration:
-        return OPEN
-    if age < open_duration + timedelta(minutes=policy.epoch_minutes):
-        if infra_times and max(infra_times) > trip:
-            return OPEN
-        return HALF_OPEN
-    return CLOSED
-
-
-def _trip_time(infra_times: Sequence[datetime], policy) -> datetime | None:
+    epoch = timedelta(minutes=policy.epoch_minutes)
+    open_duration = policy.circuit.open_epochs * epoch
     times = sorted(infra_times)
     threshold = policy.circuit.trip_infra_failures
     window = timedelta(minutes=policy.circuit.trip_window_minutes)
     trip: datetime | None = None
     for index, stamp in enumerate(times):
-        if index + 1 < threshold:
-            continue
-        if stamp - times[index + 1 - threshold] <= window:
+        burst = (
+            index + 1 >= threshold and stamp - times[index + 1 - threshold] <= window
+        )
+        retry_failed = trip is not None and stamp - trip < open_duration + epoch
+        if burst or retry_failed:
             trip = stamp
-    return trip
+    if trip is None:
+        return CLOSED
+    if now - trip < open_duration:
+        return OPEN
+    if now - trip < open_duration + epoch:
+        return HALF_OPEN
+    return CLOSED
 
 
 def budget_for(

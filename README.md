@@ -122,7 +122,7 @@ in the expression is the belt to that braces.
 | `budgets` | Native units spent, the margin that covers the 30-minute blind spot, the paced cap, and the hard cap. `margin_factor` is 2 while the ledger is stale or a drift alert is open, 4 while both are, and `margin_reason` says which |
 | `staleness` | `normal`, `degraded` (margins doubled), `stale` (hosted providers become fallback-only) |
 | `circuits` | `closed`, `open`, `half_open`. Derived each tick from the ledger, never stored |
-| `reads` | The last two ticks' read outcomes per provider. Two consecutive failures reject a provider |
+| `reads` | Recent provider read outcomes up to the rejection threshold, two by default and at most 256 |
 | `pressure` | Rolling 30-minute median job start latency, in seconds |
 
 Reject reasons: `not_live`, `circuit_open`, `circuit_half_open`,
@@ -140,7 +140,7 @@ mise run verify                   # the whole gate, via ./scripts/verify
 mise run lint                     # just ruff
 mise run test                     # just pytest
 GH_TOKEN=$(gh auth token) uv run scheduler allocate \
-  --dry-run --ledger-dir /tmp/ledger
+  --dry-run
 ```
 
 `mise run verify` runs `./scripts/verify`: gitleaks, ruff format and check (with
@@ -152,7 +152,10 @@ A dry run reads the organization, builds the ledger, prints the decision as
 JSON on stdout and a summary on stderr, and writes no variable. `--now ISO`
 pins the clock. `--reconcile` forces the daily vendor comparison.
 
-`mise run allocate-dry` is the same thing against the repository's own `ledger/`.
+By default, both the CLI and `mise run allocate-dry` store monthly files in
+`$XDG_STATE_HOME/runtime-scheduler/ledger`. With no state directory configured,
+they use `~/.local/state/runtime-scheduler/ledger`. Use `--ledger-dir` to select
+another private location. Keep these files outside the public checkout.
 
 ## Modes
 
@@ -160,10 +163,14 @@ The allocate workflow publishes only when the dispatch input says `publish`,
 or when a scheduled run finds `vars.ALLOCATE_MODE == 'publish'`. Anything else
 is a dry run.
 
-**A dry run still builds and commits the ledger.** That is what accumulates the
-14 days of history the first paced month needs, and it is what keeps GitHub
-from disabling the scheduled workflows after 60 days of no repository activity.
-Only the variables are withheld.
+Both workflow modes save accounting to a dedicated private repository.
+The allocator checks the repository ID and visibility before reading or
+pushing data. The scheduler token needs read and write access to that
+repository. The public workflow suppresses the detailed report, warnings
+and API responses. Run the CLI in a private environment for diagnostics.
+
+An independent monthly empty commit keeps the public schedules active
+during long periods without code changes. It has no accounting access.
 
 ## What is live today
 
@@ -185,6 +192,7 @@ allowance.
 | `linux.yml`, `windows.yml`, `macos.yml` | The reusable workflows callers name. The route expression lives here; callers pass nothing |
 | `release.yml` | One job, literal `ubuntu-latest`, no fallback. Side-effecting work |
 | `allocate.yml` | Every 15 minutes: build the ledger, decide, publish, commit |
+| `heartbeat.yml` | Record public activity monthly without job data |
 | `watchdog.yml` | Offset by half an epoch: reset routes when the decision expired |
 | `contract.yml` | Weekly: prove the undocumented E4a job-output behavior still holds |
 | `contract-probe.yml` | The red-by-design probe `contract.yml` dispatches |
@@ -195,8 +203,8 @@ allowance.
 ```
 policy.toml        every knob: reserves, allowances, rates, labels, liveness
 scheduler/         the package. No runtime dependencies
-ledger/            ledger/YYYY-MM.json, committed by the allocate workflow
+ledger/            monthly accounting format and access rules
 tests/             pytest
 scripts/verify     the gate every other check runs through
-scripts/e1*.sh     Phase 0 leftovers
+scripts/allocate.sh  private accounting checkout and update
 ```

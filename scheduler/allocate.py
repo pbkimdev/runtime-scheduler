@@ -82,7 +82,9 @@ def allocate(now: datetime, policy, facts) -> Decision:
             else:
                 rejected[provider] = reason.code
 
-        normalized = facts.ledger.normalized_by_provider(name, capable)
+        normalized = facts.ledger.normalized_by_provider(
+            name, capable, owner=policy.repos.org
+        )
         shares = shares_for(normalized, capable)
         target = 1.0 / len(capable)
         deficits = {provider: target - shares[provider] for provider in capable}
@@ -93,14 +95,30 @@ def allocate(now: datetime, policy, facts) -> Decision:
                 p for p in by_deficit(fallback, deficits, policy.tiebreak) if p != first
             ]
             status = STATUS_OK
-        elif fallback:
-            chosen = by_deficit(fallback, deficits, policy.tiebreak)
-            status = STATUS_PACING
         else:
-            chosen = []
-            status = STATUS_NONE
+            chosen = by_deficit(fallback, deficits, policy.tiebreak)
+            # Only pacing can yield to a necessary primary.
+            eligible = next(
+                (
+                    p
+                    for p in chosen
+                    if eligibility.reasons_for(
+                        facts.provider_states[p], facts.staleness, policy
+                    )
+                    == [eligibility.PACING_EXCEEDED]
+                ),
+                None,
+            )
+            if eligible is not None:
+                chosen.remove(eligible)
+                chosen.insert(0, eligible)
+            status = STATUS_PACING if eligible is not None else STATUS_NONE
 
         labels = [family.labels[provider] for provider in chosen]
+        if status == STATUS_NONE:
+            labels = [family.default_label] + [
+                label for label in labels if label != family.default_label
+            ]
         while len(labels) < family.route_slots:
             labels.append(family.default_label)
         labels = labels[: family.route_slots]
@@ -153,6 +171,8 @@ def state_json(
             for provider, state in facts.provider_states.items()
         },
         "cursor": facts.ledger.cursor,
+        "cursor_base": facts.ledger.loaded_digest,
+        "jobs_added": facts.jobs_added,
         "staleness": facts.staleness,
         "circuits": {
             provider: state.circuit for provider, state in facts.provider_states.items()

@@ -32,7 +32,7 @@ description = "The whole gate, via ./scripts/verify"
 run = "./scripts/verify"
 
 [tasks.allocate-dry]
-description = "Allocator dry run against the repository's own ledger"
+description = "Allocator dry run against the local state directory"
 run = "uv run scheduler allocate --dry-run"
 
 [tasks.contract]

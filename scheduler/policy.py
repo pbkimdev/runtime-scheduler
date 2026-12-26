@@ -6,6 +6,7 @@ code 2 with nothing written, so a bad policy never publishes a route.
 
 from __future__ import annotations
 
+import math
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,8 +14,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-FAMILIES = ("linux", "windows", "macos")
+ROUTE_VARIABLES = {
+    "linux": (
+        "RUNTIME_ROUTE_LINUX_1",
+        "RUNTIME_ROUTE_LINUX_2",
+        "RUNTIME_ROUTE_LINUX_3",
+    ),
+    "windows": ("RUNTIME_ROUTE_WINDOWS_1", "RUNTIME_ROUTE_WINDOWS_2"),
+    "macos": ("RUNTIME_ROUTE_MACOS_1", "RUNTIME_ROUTE_MACOS_2"),
+}
+FAMILIES = tuple(ROUTE_VARIABLES)
 PROVIDERS = ("github", "blacksmith", "archbox")
+# Each tick stores a timestamp and one read result per provider in RUNTIME_STATE.
+# Keep the largest read history well under the state's 40,000-byte limit.
+MAX_READ_FAILURES = 256
 
 
 class PolicyError(Exception):
@@ -128,18 +141,72 @@ def _req(table: Mapping[str, Any], key: str, where: str) -> Any:
     return table[key]
 
 
-def _fraction(value: Any, where: str) -> float:
-    if not isinstance(value, (int, float)) or not 0.0 <= float(value) < 1.0:
-        raise PolicyError(f"{where}: expected a fraction in [0, 1), got {value!r}")
-    return float(value)
+def _capabilities(entry: Mapping[str, Any], name: str) -> tuple[str, ...]:
+    values = _req(entry, "capable", f"[families.{name}]")
+    if (
+        not isinstance(values, list)
+        or not values
+        or not all(isinstance(v, str) for v in values)
+        or len(set(values)) != len(values)
+    ):
+        raise PolicyError(
+            f"[families.{name}]: capable must be a non-empty list of unique providers"
+        )
+    return tuple(values)
+
+
+def _boolean(table: Mapping[str, Any], key: str, where: str) -> bool:
+    value = _req(table, key, where)
+    if not isinstance(value, bool):
+        raise PolicyError(f"{where}: {key} must be a boolean")
+    return value
+
+
+def _integer(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    value = _req(table, key, where)
+    if type(value) is not int:
+        raise PolicyError(f"{where}: {key} must be an integer")
+    if minimum is not None and value < minimum:
+        raise PolicyError(f"{where}: {key} must be at least {minimum}")
+    if maximum is not None and value > maximum:
+        raise PolicyError(f"{where}: {key} must be at most {maximum}")
+    return value
+
+
+def _number(table: Mapping[str, Any], key: str, where: str) -> float:
+    value = _req(table, key, where)
+    if type(value) not in (int, float):
+        raise PolicyError(f"{where}: {key} must be a number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise PolicyError(f"{where}: {key} must be finite") from exc
+    if not math.isfinite(number):
+        raise PolicyError(f"{where}: {key} must be finite")
+    return number
+
+
+def _fraction(table: Mapping[str, Any], key: str, where: str) -> float:
+    value = _number(table, key, where)
+    if not 0.0 <= value < 1.0:
+        raise PolicyError(f"{where}: {key} must be a fraction in [0, 1)")
+    return value
 
 
 def _rate_table(table: Mapping[str, Any], where: str) -> tuple[tuple[str, float], ...]:
     rows: list[tuple[str, float]] = []
-    for pattern, rate in table.items():
-        if not isinstance(rate, (int, float)) or rate < 0:
+    for pattern in table:
+        rate = _number(table, pattern, where)
+        if rate < 0:
             raise PolicyError(f"{where}: rate for {pattern!r} must be >= 0")
-        rows.append((pattern, float(rate)))
+        rows.append((pattern, rate))
     if not rows:
         raise PolicyError(f"{where}: empty rate table")
     return tuple(rows)
@@ -174,10 +241,6 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
     recon_raw = _req(raw, "reconciliation", where)
     rescue_raw = _req(raw, "rescue", where)
 
-    epoch_minutes = int(_req(epoch, "minutes", "[epoch]"))
-    if epoch_minutes <= 0:
-        raise PolicyError("[epoch]: minutes must be positive")
-
     tiebreak = tuple(_req(allocation, "tiebreak", "[allocation]"))
     if set(tiebreak) != set(PROVIDERS):
         raise PolicyError(
@@ -190,19 +253,19 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
         entry = _req(providers_raw, name, "[providers]")
         providers[name] = Provider(
             name=name,
-            hosted=bool(_req(entry, "hosted", f"[providers.{name}]")),
-            live=bool(_req(entry, "live", f"[providers.{name}]")),
+            hosted=_boolean(entry, "hosted", f"[providers.{name}]"),
+            live=_boolean(entry, "live", f"[providers.{name}]"),
         )
 
     reserves: dict[str, float] = {}
     for name in ("github", "blacksmith"):
-        reserves[name] = _fraction(_req(reserves_raw, name, "[reserves]"), "[reserves]")
+        reserves[name] = _fraction(reserves_raw, name, "[reserves]")
     reserves["archbox"] = 0.0
 
     families: dict[str, Family] = {}
     for name in FAMILIES:
         entry = _req(families_raw, name, "[families]")
-        capable = tuple(_req(entry, "capable", f"[families.{name}]"))
+        capable = _capabilities(entry, name)
         unknown = set(capable) - set(PROVIDERS)
         if unknown:
             raise PolicyError(f"[families.{name}]: unknown providers {sorted(unknown)}")
@@ -212,9 +275,10 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
             raise PolicyError(
                 f"[families.{name}.labels]: no label for {sorted(missing)}"
             )
-        slots = int(_req(entry, "route_slots", f"[families.{name}]"))
-        if slots < 1:
-            raise PolicyError(f"[families.{name}]: route_slots must be >= 1")
+        slots = _req(entry, "route_slots", f"[families.{name}]")
+        expected = len(ROUTE_VARIABLES[name])
+        if type(slots) is not int or slots != expected:
+            raise PolicyError(f"[families.{name}]: route_slots must equal {expected}")
         families[name] = Family(
             name=name,
             capable=capable,
@@ -223,54 +287,59 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
             labels=MappingProxyType(labels),
         )
 
+    if "archbox" not in families["linux"].labels and any(
+        "archbox" in family.capable for family in families.values()
+    ):
+        raise PolicyError("[families.linux.labels]: missing archbox inventory label")
+
     scan = str(_req(repos_raw, "scan", "[repos]"))
     if scan != "all":
         raise PolicyError(f"[repos]: scan must be 'all', got {scan!r}")
 
     return Policy(
-        epoch_minutes=epoch_minutes,
-        route_expiry_epochs=int(_req(epoch, "route_expiry_epochs", "[epoch]")),
-        band_percentage_points=float(
-            _req(allocation, "band_percentage_points", "[allocation]")
+        epoch_minutes=_integer(epoch, "minutes", "[epoch]", minimum=1),
+        route_expiry_epochs=_integer(epoch, "route_expiry_epochs", "[epoch]"),
+        band_percentage_points=_number(
+            allocation, "band_percentage_points", "[allocation]"
         ),
         tiebreak=tiebreak,
-        slack=_fraction(_req(pacing, "slack", "[pacing]"), "[pacing]"),
+        slack=_fraction(pacing, "slack", "[pacing]"),
         reserves=MappingProxyType(reserves),
         margins=Margins(
-            floor_native_units=float(
-                _req(margins_raw, "floor_native_units", "[margins]")
+            floor_native_units=_number(margins_raw, "floor_native_units", "[margins]"),
+            peak_window_minutes=_integer(
+                margins_raw, "peak_window_minutes", "[margins]"
             ),
-            peak_window_minutes=int(
-                _req(margins_raw, "peak_window_minutes", "[margins]")
-            ),
-            peak_lookback_days=int(
-                _req(margins_raw, "peak_lookback_days", "[margins]")
-            ),
-            stale_multiplier=float(_req(margins_raw, "stale_multiplier", "[margins]")),
+            peak_lookback_days=_integer(margins_raw, "peak_lookback_days", "[margins]"),
+            stale_multiplier=_number(margins_raw, "stale_multiplier", "[margins]"),
         ),
         capacity=Capacity(
-            archbox_min_idle_runners=int(
-                _req(capacity_raw, "archbox_min_idle_runners", "[capacity]")
+            archbox_min_idle_runners=_integer(
+                capacity_raw, "archbox_min_idle_runners", "[capacity]"
             ),
-            max_start_latency_s=float(
-                _req(capacity_raw, "max_start_latency_s", "[capacity]")
+            max_start_latency_s=_number(
+                capacity_raw, "max_start_latency_s", "[capacity]"
             ),
         ),
         circuit=Circuit(
-            trip_infra_failures=int(
-                _req(circuit_raw, "trip_infra_failures", "[circuit]")
+            trip_infra_failures=_integer(
+                circuit_raw, "trip_infra_failures", "[circuit]", minimum=1
             ),
-            trip_window_minutes=int(
-                _req(circuit_raw, "trip_window_minutes", "[circuit]")
+            trip_window_minutes=_integer(
+                circuit_raw, "trip_window_minutes", "[circuit]"
             ),
-            trip_read_failures=int(
-                _req(circuit_raw, "trip_read_failures", "[circuit]")
+            trip_read_failures=_integer(
+                circuit_raw,
+                "trip_read_failures",
+                "[circuit]",
+                minimum=1,
+                maximum=MAX_READ_FAILURES,
             ),
-            open_epochs=int(_req(circuit_raw, "open_epochs", "[circuit]")),
+            open_epochs=_integer(circuit_raw, "open_epochs", "[circuit]"),
         ),
         allowances=MappingProxyType(
             {
-                key: float(_req(allowances_raw, key, "[allowances]"))
+                key: _number(allowances_raw, key, "[allowances]")
                 for key in (
                     "github_org_native_minutes",
                     "github_personal_native_minutes",
@@ -287,15 +356,15 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
             personal=tuple(_req(repos_raw, "personal", "[repos]")),
         ),
         ledger=LedgerPolicy(
-            overlap_minutes=int(_req(ledger_raw, "overlap_minutes", "[ledger]")),
-            safety_seconds=int(_req(ledger_raw, "safety_seconds", "[ledger]")),
-            commit_heartbeat_minutes=int(
-                _req(ledger_raw, "commit_heartbeat_minutes", "[ledger]")
+            overlap_minutes=_integer(ledger_raw, "overlap_minutes", "[ledger]"),
+            safety_seconds=_integer(ledger_raw, "safety_seconds", "[ledger]"),
+            commit_heartbeat_minutes=_integer(
+                ledger_raw, "commit_heartbeat_minutes", "[ledger]"
             ),
             exclude_repos=tuple(_req(ledger_raw, "exclude_repos", "[ledger]")),
         ),
-        watchdog_max_state_age_epochs=int(
-            _req(watchdog_raw, "max_state_age_epochs", "[watchdog]")
+        watchdog_max_state_age_epochs=_integer(
+            watchdog_raw, "max_state_age_epochs", "[watchdog]"
         ),
         native_rates=_rate_table(
             _req(norm_raw, "native", "[normalization]"), "[normalization.native]"
@@ -306,23 +375,22 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
         ),
         github_os_multiplier=MappingProxyType(
             {
-                family: float(
-                    _req(
-                        _req(norm_raw, "github_os_multiplier", "[normalization]"),
-                        family,
-                        "[normalization.github_os_multiplier]",
-                    )
+                family: _number(
+                    _req(norm_raw, "github_os_multiplier", "[normalization]"),
+                    family,
+                    "[normalization.github_os_multiplier]",
                 )
                 for family in FAMILIES
             }
         ),
         reconciliation=Reconciliation(
-            hour_utc=int(_req(recon_raw, "hour_utc", "[reconciliation]")),
+            hour_utc=_integer(recon_raw, "hour_utc", "[reconciliation]"),
             drift_alert_fraction=_fraction(
-                _req(recon_raw, "drift_alert_fraction", "[reconciliation]"),
+                recon_raw,
+                "drift_alert_fraction",
                 "[reconciliation]",
             ),
         ),
-        rescue_enabled=bool(_req(rescue_raw, "enabled", "[rescue]")),
-        rescue_max_queue_minutes=int(_req(rescue_raw, "max_queue_minutes", "[rescue]")),
+        rescue_enabled=_boolean(rescue_raw, "enabled", "[rescue]"),
+        rescue_max_queue_minutes=_integer(rescue_raw, "max_queue_minutes", "[rescue]"),
     )

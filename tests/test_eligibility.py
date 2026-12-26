@@ -164,6 +164,9 @@ def test_a_failure_while_half_open_reopens_it(policy):
     times = _infra(3, NOW - timedelta(minutes=75), spacing_minutes=5)
     times.append(NOW - timedelta(minutes=2))
     assert el.circuit_state(NOW, times, policy) == el.OPEN
+    assert el.circuit_state(NOW + timedelta(minutes=15), times, policy) == el.OPEN
+    assert el.circuit_state(NOW + timedelta(minutes=60), times, policy) == el.HALF_OPEN
+    assert el.circuit_state(NOW + timedelta(minutes=75), times, policy) == el.CLOSED
 
 
 def test_the_circuit_closes_after_a_clean_half_open_epoch(policy):
@@ -197,7 +200,7 @@ def test_a_drift_alert_doubles_every_margin(policy):
     assert drifted.as_state()["margin_reason"] == "drift"
 
 
-def test_the_drift_window_expires(policy):
+def test_archbox_margin_doubles_during_drift(policy):
     """Archbox has no allowance, so its budget still has to carry the factor."""
     budget = el.budget_for(
         "archbox", used=0, peak30=0, now=NOW, policy=policy, stale=False, drift=True
@@ -205,3 +208,10 @@ def test_the_drift_window_expires(policy):
     assert budget.cap_hard is None
     assert budget.margin == 120
     assert budget.margin_reason == "drift"
+
+
+def test_a_late_failure_keeps_the_circuit_open_at_the_old_half_open_tick(policy):
+    times = _infra(3, NOW - timedelta(minutes=75), spacing_minutes=5)
+    times.append(NOW - timedelta(minutes=10))
+    assert el.circuit_state(NOW, times, policy) == el.OPEN
+    assert el.circuit_state(NOW + timedelta(minutes=51), times, policy) == el.HALF_OPEN

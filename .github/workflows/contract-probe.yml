@@ -1,4 +1,5 @@
 name: contract-probe (red by design)
+run-name: E4a probe ${{ inputs.dispatch_id }}
 
 # This run is supposed to fail. It exercises the one undocumented behavior the
 # fallback chain rests on: whether `needs.<job>.outputs` survives a failed job
@@ -9,6 +10,11 @@ name: contract-probe (red by design)
 
 on:
   workflow_dispatch:
+    inputs:
+      dispatch_id:
+        description: ID supplied by the contract check.
+        type: string
+        required: false
 
 permissions:
   contents: read

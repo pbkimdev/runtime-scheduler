@@ -19,6 +19,9 @@ class FakeClient:
         return dict(self.current)
 
     def patch_org_variable(self, org, name, value):
+        assert name in self.current, (
+            "PATCH cannot create an absent organization variable"
+        )
         self.writes.append((name, value))
         self.current[name] = value
 
@@ -110,3 +113,33 @@ def test_dry_run_still_reports_a_stale_state_red(policy):
     assert client.writes == []
     assert result.written == []
     assert code == 1
+
+
+@pytest.mark.parametrize("state", [[1], {"expires_at": 4}, {"expires_at": "broken"}])
+def test_malformed_state_still_restores_defaults(policy, state):
+    expected = {
+        f"RUNTIME_ROUTE_{family}_{slot}": label
+        for family, label, slots in (
+            ("LINUX", "ubuntu-latest", 3),
+            ("WINDOWS", "windows-latest", 2),
+            ("MACOS", "macos-latest", 2),
+        )
+        for slot in range(1, slots + 1)
+    }
+    current = dict.fromkeys(expected, "custom-label")
+    current["RUNTIME_STATE"] = json.dumps(state)
+    client = FakeClient(current)
+    code, result = wd.run(client, policy, NOW, dry_run=False)
+    assert code == 1
+    assert result.decision.reset
+    written = dict(client.writes)
+    assert expected.items() <= written.items()
+    assert json.loads(written["RUNTIME_STATE"])["status"] == wd.RESET_STATUS
+
+
+def test_missing_variables_use_the_workflow_default_without_blocking_reset(policy):
+    client = FakeClient({"RUNTIME_ROUTE_LINUX_2": "archbox-linux-x64"})
+    code, result = wd.run(client, policy, NOW, dry_run=False)
+    assert code == 1
+    assert result.written == ["RUNTIME_ROUTE_LINUX_2"]
+    assert client.writes == [("RUNTIME_ROUTE_LINUX_2", "ubuntu-latest")]

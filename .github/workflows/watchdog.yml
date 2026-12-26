@@ -24,11 +24,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: watchdog
-  cancel-in-progress: false
+  group: runtime-scheduler-writes
+  queue: max
 
 jobs:
   watchdog:
+    if: >-
+      github.repository_id == '1351272017' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -36,6 +38,8 @@ jobs:
       MODE: ${{ (inputs.mode == 'publish' || (github.event_name == 'schedule' && vars.ALLOCATE_MODE == 'publish')) && 'publish' || 'dry-run' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       # astral-sh/setup-uv v10.0.1
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
       - run: uv sync --frozen

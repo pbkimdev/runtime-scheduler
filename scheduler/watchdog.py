@@ -6,14 +6,13 @@ defect. It does not cover an expired token, which both workflows share.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from .facts import ROUTE_VARIABLES, STATE_VARIABLE
-from .ledger import format_ts, parse_ts
+from .facts import ROUTE_VARIABLES, STATE_VARIABLE, decode_state, state_time
+from .ledger import format_ts
 from .publish import serialize_state
 
 RESET_STATUS = "watchdog_reset"
@@ -42,7 +41,7 @@ class WatchdogResult:
 def decide(now: datetime, state: Mapping[str, Any] | None, policy) -> WatchdogDecision:
     if not state:
         return WatchdogDecision(True, NO_STATE)
-    expires_at = parse_ts(state.get("expires_at"))
+    expires_at = state_time(state.get("expires_at"))
     if expires_at is None:
         return WatchdogDecision(True, NO_EXPIRY)
     age_s = (now.astimezone(UTC) - expires_at).total_seconds()
@@ -69,11 +68,7 @@ def run(
 ) -> tuple[int, WatchdogResult]:
     org = policy.repos.org
     current = client.list_org_variables(org)
-    raw_state = current.get(STATE_VARIABLE)
-    try:
-        state = json.loads(raw_state) if raw_state else None
-    except json.JSONDecodeError:
-        state = None
+    state = decode_state(current.get(STATE_VARIABLE))
 
     decision = decide(now, state, policy)
     result = WatchdogResult(decision=decision, dry_run=dry_run)
@@ -81,14 +76,15 @@ def run(
         return 0, result
 
     for name, default in default_routes(policy).items():
-        if current.get(name) == default:
+        # Absent variables use the workflow default. PATCH cannot create them.
+        if current.get(name, default) == default:
             result.skipped.append(name)
             continue
         if not dry_run:
             client.patch_org_variable(org, name, default)
         result.written.append(name)
 
-    reset_state = dict(state or {})
+    reset_state = state.copy()
     reset_state.update(
         {
             "status": RESET_STATUS,
@@ -97,7 +93,7 @@ def run(
             "routes_reset": result.written,
         }
     )
-    if not dry_run:
+    if not dry_run and STATE_VARIABLE in current:
         client.patch_org_variable(org, STATE_VARIABLE, serialize_state(reset_state))
 
     # Non-zero whenever a reset happened, not only when a route value moved:

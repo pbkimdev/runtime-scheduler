@@ -33,7 +33,6 @@ EXIT_POLICY = 2
 EXIT_PUBLISH = 3
 
 DEFAULT_POLICY = "policy.toml"
-DEFAULT_LEDGER_DIR = "ledger"
 
 
 def env(name: str) -> str | None:
@@ -209,8 +208,7 @@ def ledger_commit_reason(facts, results, heartbeat_minutes: int) -> str:
     """Why this tick's ledger is worth a commit, or `none`.
 
     Committing every tick would put ~96 commits a day on a repository where
-    most ticks see nothing new. The heartbeat keeps the repository active for
-    the 60-day scheduled-workflow rule without that noise.
+    most ticks see nothing new. The heartbeat bounds the next catch-up scan.
     """
     if facts.jobs_added:
         return "jobs"
@@ -295,7 +293,7 @@ def cmd_allocate(args: argparse.Namespace) -> int:
     )
     changed = reason != "none"
     if changed:
-        facts.ledger.write(ledger_dir)
+        facts.save_ledgers(ledger_dir)
     _emit_output("ledger_changed", "true" if changed else "false")
 
     try:
@@ -414,7 +412,12 @@ def build_parser() -> argparse.ArgumentParser:
     allocate.add_argument("--policy", default=DEFAULT_POLICY)
     allocate.add_argument("--dry-run", action="store_true")
     allocate.add_argument("--now", default=None, help="ISO timestamp, for tests")
-    allocate.add_argument("--ledger-dir", default=DEFAULT_LEDGER_DIR)
+    state_home = Path(env("XDG_STATE_HOME") or ".")
+    if not state_home.is_absolute():
+        state_home = Path.home() / ".local/state"
+    allocate.add_argument(
+        "--ledger-dir", default=state_home / "runtime-scheduler" / "ledger"
+    )
     allocate.add_argument(
         "--reconcile", action="store_true", help="force reconciliation this tick"
     )

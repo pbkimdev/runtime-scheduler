@@ -1,15 +1,13 @@
 # The ledger
 
-`ledger/YYYY-MM.json` is the scheduler's own record of consumed compute for one
+The private repository holds one `ledger/YYYY-MM.json` file per month. It is the record of consumed compute for one
 calendar month. It is the primary quota source (ADR 0008); the vendor billing
 reports are the reconciliation baseline, not the running total.
 
-The allocate workflow rewrites and commits the file when the tick was worth
-recording: new jobs arrived, a reconciliation ran, or the cursor has moved more
-than `commit_heartbeat_minutes` past the committed one. A quiet tick leaves the
-file alone, so a quiet organization gets an hourly commit rather than 96 a day.
-The heartbeat is also what keeps the scheduled workflows alive, because GitHub
-disables them after 60 days without repository activity (evidence #8).
+The allocator commits a private update when jobs arrive, reconciliation
+runs or the cursor advances past `commit_heartbeat_minutes`. This bounds
+how far the next scan must look back. The public checkout contains only
+this format description.
 
 ## Format
 
@@ -47,7 +45,8 @@ commit diff shows the jobs that arrived and nothing else.
 | `normalized` | Normalized units: one minute on a 2-vCPU x64 Linux runner. Used only for allocation shares |
 | `latency_s` | `started_at - created_at` in seconds |
 
-## What must never be here
+## Access
 
-Job identifiers and minutes only. This repository is public. No secrets, no
-repository content, no log text.
+Keep monthly records and captures of real jobs in private storage. Use
+synthetic jobs for tests. Keep credentials, source code and log text out
+of the ledger.

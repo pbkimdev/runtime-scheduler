@@ -46,3 +46,27 @@ def test_linux_token_stays_read_only():
     assert re.search(r"^permissions:\n  contents: read\n(?! )", text, re.M)
     assert len(re.findall(r"^\s*permissions:", text, re.M)) == 1
     assert "secrets." not in text
+
+
+def test_allocator_and_watchdog_queue_in_the_same_concurrency_group() -> None:
+    configs = {}
+    for workflow in ("allocate", "watchdog"):
+        path = ROOT / ".github" / "workflows" / f"{workflow}.yml"
+        block = re.search(r"^concurrency:\n((?:^  \S.*\n)+)", path.read_text(), re.M)
+        assert block
+        configs[workflow] = dict(
+            line.strip().split(": ", 1) for line in block[1].splitlines()
+        )
+    assert configs["allocate"]["group"] == configs["watchdog"]["group"]
+    assert all(
+        config.get("queue") == "max" and config.get("cancel-in-progress") != "true"
+        for config in configs.values()
+    )
+
+
+def test_probe_title_carries_the_dispatch_id() -> None:
+    text = (ROOT / ".github" / "workflows" / "contract-probe.yml").read_text()
+    assert re.search(
+        r"^run-name: E4a probe \$\{\{ inputs\.dispatch_id \}\}$", text, re.M
+    )
+    assert "      dispatch_id:\n" in text

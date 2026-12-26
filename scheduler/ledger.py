@@ -2,17 +2,19 @@
 
 The ledger is the primary quota source (ADR 0008). It is built from the jobs
 API, keyed on (run_id, run_attempt, job_id) so a re-run attempt is a new
-allocation (E15), and committed to the repository so the audit trail and the
-scheduled-workflow activity both come free.
+allocation (E15), and committed to private storage.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import statistics
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
+from fnmatch import fnmatchcase
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -154,12 +156,21 @@ def build_record(
     routed = (
         any(name.endswith(suffix) for suffix in ROUTED_SUFFIXES)
         and private
+        and repo_full_name.partition("/")[0].casefold() == policy.repos.org.casefold()
         and not is_fork_pull_request(run)
     )
     seconds = max(0.0, (completed - started).total_seconds())
     conclusion = job.get("conclusion") or ""
     work = work_outcome(job.get("steps") or ())
-    label = labels[0] if labels else ""
+    label = next(
+        (
+            label
+            for label in labels
+            if provider_for([label]) == provider
+            and any(fnmatchcase(label, glob) for glob, _ in policy.normalized_rates)
+        ),
+        next((label for label in labels if provider_for([label]) == provider), ""),
+    )
 
     return JobRecord(
         key=job_key(
@@ -213,6 +224,7 @@ class MonthLedger:
     # The cursor as it stands in the committed file. `cursor` moves during a
     # tick; this does not, so the commit heartbeat measures against disk.
     loaded_cursor: str = ""
+    loaded_digest: str | None = None
 
     def __post_init__(self) -> None:
         if not self.loaded_cursor:
@@ -222,7 +234,12 @@ class MonthLedger:
 
     @classmethod
     def path_for(cls, ledger_dir: Path | str, month: str) -> Path:
-        return Path(ledger_dir) / f"{month}.json"
+        if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
+            raise ValueError("invalid ledger month")
+        path = Path(ledger_dir) / f"{month}.json"
+        if path.is_symlink():
+            raise ValueError("ledger must not be a symlink")
+        return path
 
     @classmethod
     def load(
@@ -232,7 +249,10 @@ class MonthLedger:
         path = cls.path_for(ledger_dir, month)
         if not path.exists():
             return cls(month=month, cursor=format_ts(month_start))
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        contents = path.read_bytes()
+        raw = json.loads(contents)
+        if not isinstance(raw, dict) or raw.get("month", month) != month:
+            raise ValueError("ledger does not match requested month")
         jobs = {}
         for entry in raw.get("jobs", []):
             entry = dict(entry)
@@ -240,7 +260,8 @@ class MonthLedger:
             record = JobRecord(**entry)
             jobs[record.key] = record
         return cls(
-            month=raw.get("month", month),
+            month=month,
+            loaded_digest=sha256(contents).hexdigest(),
             cursor=raw.get("cursor", format_ts(month_start)),
             reconciled_on=raw.get("reconciled_on"),
             drift_alert_until=raw.get("drift_alert_until"),
@@ -279,7 +300,7 @@ class MonthLedger:
 
     def write(self, ledger_dir: Path | str) -> Path:
         path = self.path_for(ledger_dir, self.month)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.write_text(self.dumps(), encoding="utf-8")
         return path
 
@@ -360,22 +381,26 @@ class MonthLedger:
         total = sum(
             record.native
             for record in self.jobs.values()
-            if record.provider == provider and (owner is None or record.owner == owner)
+            if record.provider == provider
+            and (owner is None or record.owner.casefold() == owner.casefold())
         )
         for correction in self.corrections:
             if correction.get("provider") == provider and (
-                owner is None or correction.get("owner") == owner
+                owner is None
+                or str(correction.get("owner", "")).casefold() == owner.casefold()
             ):
                 total += float(correction.get("delta", 0.0))
         return total
 
     def normalized_by_provider(
-        self, family: str, providers: Sequence[str]
+        self, family: str, providers: Sequence[str], *, owner: str | None = None
     ) -> dict[str, float]:
         """Only routed jobs count toward a family denominator. A public repo,
         a personal repo, or a fork PR had no choice of provider."""
         totals = {provider: 0.0 for provider in providers}
         for record in self.jobs.values():
+            if owner is not None and record.owner.casefold() != owner.casefold():
+                continue
             if record.family != family or not record.routed:
                 continue
             if record.provider in totals:
@@ -400,7 +425,7 @@ class MonthLedger:
         for record in self.jobs.values():
             if record.provider != provider:
                 continue
-            if owner is not None and record.owner != owner:
+            if owner is not None and record.owner.casefold() != owner.casefold():
                 continue
             if private_only and not record.private:
                 continue

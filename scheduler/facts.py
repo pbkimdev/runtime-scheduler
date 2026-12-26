@@ -14,17 +14,9 @@ from .github import GitHubClient, GitHubError
 from .ledger import MonthLedger, build_record, format_ts, parse_ts
 from .pacing import month_bounds, month_key
 from .policy import PROVIDERS, Policy
+from .policy import ROUTE_VARIABLES as ROUTE_VARIABLES
 
 STATE_VARIABLE = "RUNTIME_STATE"
-ROUTE_VARIABLES = {
-    "linux": (
-        "RUNTIME_ROUTE_LINUX_1",
-        "RUNTIME_ROUTE_LINUX_2",
-        "RUNTIME_ROUTE_LINUX_3",
-    ),
-    "windows": ("RUNTIME_ROUTE_WINDOWS_1", "RUNTIME_ROUTE_WINDOWS_2"),
-    "macos": ("RUNTIME_ROUTE_MACOS_1", "RUNTIME_ROUTE_MACOS_2"),
-}
 
 NORMAL = "normal"
 DEGRADED = "degraded"
@@ -53,6 +45,13 @@ class Facts:
     read_failures: dict[str, int] = field(default_factory=dict)
     idle_archbox: int = 0
     scan_ok: bool = True
+    previous_ledger: MonthLedger | None = None
+    rolling: MonthLedger | None = None
+
+    def save_ledgers(self, directory: Path) -> None:
+        if self.previous_ledger and self.previous_ledger.dirty:
+            self.previous_ledger.write(directory)
+        self.ledger.write(directory)
 
 
 def staleness_for(cursor_age_s: float, policy: Policy) -> str:
@@ -69,12 +68,27 @@ def read_state(client: GitHubClient, org: str) -> dict[str, Any]:
         raw = client.get_org_variable(org, STATE_VARIABLE)
     except GitHubError:
         return {}
+    return decode_state(raw)
+
+
+def decode_state(raw: str | None) -> dict[str, Any]:
     if not raw:
         return {}
     try:
-        return json.loads(raw)
+        state = json.loads(raw)
     except json.JSONDecodeError:
         return {}
+    return state if isinstance(state, dict) else {}
+
+
+def state_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(UTC) if stamp.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
 
 
 def _trailing_failures(reads: list[dict[str, Any]], provider: str) -> int:
@@ -132,7 +146,7 @@ def _scan_repos(
     ledger: MonthLedger,
     repos: list[tuple[str, bool]],
     scan_from: datetime,
-    month_start: datetime,
+    previous: MonthLedger | None,
     warnings: list[str],
 ) -> ScanResult:
     result = ScanResult()
@@ -164,11 +178,11 @@ def _scan_repos(
                     policy=policy,
                     warnings=warnings,
                 )
-                if (
-                    record is not None
-                    and record.completed >= month_start
-                    and ledger.add(record)
-                ):
+                if record is None:
+                    continue
+                key = month_key(record.completed)
+                target = ledger if key == ledger.month else previous
+                if target is not None and key == target.month and target.add(record):
                     result.jobs_added += 1
     return result
 
@@ -186,6 +200,8 @@ def _note_inflight(run: dict[str, Any], result: ScanResult) -> None:
 def _idle_archbox_runners(
     client: GitHubClient, policy: Policy, warnings: list[str]
 ) -> tuple[int, bool]:
+    if not any("archbox" in family.capable for family in policy.families.values()):
+        return 0, True
     idle = 0
     archbox_label = policy.families["linux"].labels["archbox"]
     try:
@@ -212,7 +228,9 @@ def build_provider_states(
     read_failures: dict[str, int],
     idle_archbox: int,
     pressure: dict[str, float | None],
+    rolling: MonthLedger | None = None,
 ) -> dict[str, eligibility.ProviderState]:
+    rolling = rolling or ledger
     drift = ledger.drift_alert_active(now)
     states: dict[str, eligibility.ProviderState] = {}
     for provider in PROVIDERS:
@@ -221,7 +239,9 @@ def build_provider_states(
             live=policy.is_live(provider),
             hosted=policy.providers[provider].hosted,
             circuit=eligibility.circuit_state(
-                now, ledger.infra_times(provider), policy
+                now,
+                rolling.infra_times(provider),
+                policy,
             ),
             read_failures=read_failures[provider],
             idle_runners=idle_archbox if provider == "archbox" else None,
@@ -229,7 +249,7 @@ def build_provider_states(
             budget=eligibility.budget_for(
                 provider,
                 used=ledger.native_used(provider, owner=policy.repos.org),
-                peak30=ledger.peak30(
+                peak30=rolling.peak30(
                     provider,
                     now,
                     policy.margins.peak_window_minutes,
@@ -256,7 +276,71 @@ def refresh_budgets(facts: Facts, policy: Policy) -> None:
         read_failures=facts.read_failures,
         idle_archbox=facts.idle_archbox,
         pressure=facts.pressure,
+        rolling=facts.rolling,
     )
+
+
+def _rollover(
+    directory: Path | str,
+    ledger: MonthLedger,
+    now: datetime,
+    warnings: list[str],
+) -> tuple[datetime, MonthLedger | None]:
+    start = month_bounds(now)[0]
+    cursor = parse_ts(ledger.cursor) or start
+    prior = start - timedelta(days=1)
+    key = month_key(prior)
+    try:
+        if not MonthLedger.path_for(directory, key).exists():
+            return cursor, None
+        previous = MonthLedger.load(directory, key, month_bounds(prior)[0])
+        last = state_time(previous.cursor)
+        if not last or not month_bounds(prior)[0] <= last <= start:
+            raise ValueError("invalid prior cursor")
+        if previous.drift_alert_active(now) and not ledger.drift_alert_active(now):
+            ledger.drift_alert_until = previous.drift_alert_until
+    except (OSError, ValueError, TypeError, KeyError):
+        warnings.append("previous ledger unreadable, keeping the rollover cursor")
+        return cursor, None
+    return (last if cursor == start else cursor), previous
+
+
+def _rolling_ledger(
+    directory: Path | str,
+    now: datetime,
+    policy: Policy,
+    ledger: MonthLedger,
+    previous: MonthLedger | None,
+) -> MonthLedger:
+    # Calendar months reset spending. Latency, peak and circuit windows can span them.
+    cutoff = month_key(now - timedelta(days=policy.margins.peak_lookback_days))
+    before = month_key(month_bounds(now)[0] - timedelta(days=1))
+    jobs = previous.jobs.copy() if previous else {}
+    if cutoff < before:
+        for path in Path(directory).glob("????-??.json"):
+            if cutoff <= path.stem < before:
+                start = datetime.fromisoformat(path.stem + "-01T00:00:00Z")
+                jobs.update(MonthLedger.load(directory, path.stem, start).jobs)
+    if not jobs:
+        return ledger
+    jobs.update(ledger.jobs)
+    return MonthLedger(month=ledger.month, cursor=ledger.cursor, jobs=jobs)
+
+
+def _read_window(raw: object, threshold: int) -> list[dict]:
+    if not isinstance(raw, list) or threshold == 1:
+        return []
+    rows = []
+    for item in raw[1 - threshold :]:
+        if not isinstance(item, dict):
+            rows.clear()
+            continue
+        tick = state_time(item.get("tick"))
+        if tick is None or any(type(item.get(p)) is not bool for p in PROVIDERS):
+            rows.clear()
+            continue
+        rows.append({"tick": format_ts(tick), **{p: item[p] for p in PROVIDERS}})
+    return rows
 
 
 def collect_facts(
@@ -272,36 +356,45 @@ def collect_facts(
     warnings: list[str] = []
 
     previous_state = read_state(client, policy.repos.org)
-    # A publishing tick records its cursor in RUNTIME_STATE, which is written
-    # every tick, while the ledger file is only committed on the heartbeat. Take
-    # the newer of the two so a publish-mode allocator never rescans more than
-    # the overlap. A dry-run state describes a decision that was never
-    # published, so its cursor is not authority for anything.
-    if previous_state.get("dry_run") is False:
-        ledger.adopt_cursor(previous_state.get("cursor"), month_start)
+    # A tick that found jobs publishes before Git has committed them. If its
+    # push fails, the next scan must restart from the on-disk cursor.
+    published = state_time(previous_state.get("cursor"))
+    if (
+        ledger.loaded_digest is not None
+        and previous_state.get("cursor_base") == ledger.loaded_digest
+        and previous_state.get("dry_run") is False
+        and type(previous_state.get("jobs_added")) is int
+        and previous_state["jobs_added"] == 0
+        and published is not None
+        and published <= now
+    ):
+        ledger.adopt_cursor(format_ts(published), month_start)
 
-    cursor = parse_ts(ledger.cursor) or month_start
-    scan_from = max(
-        month_start, cursor - timedelta(minutes=policy.ledger.overlap_minutes)
-    )
+    overlap = timedelta(minutes=policy.ledger.overlap_minutes)
+    cursor, previous = _rollover(ledger_dir, ledger, now, warnings)
+    rollover_ok = not warnings
+    scan_from = cursor - overlap
 
     repos, repo_read_ok = _enumerate_repos(client, policy, warnings)
-    scan = _scan_repos(client, policy, ledger, repos, scan_from, month_start, warnings)
-    repo_read_ok = repo_read_ok and scan.ok
+    scan = _scan_repos(client, policy, ledger, repos, scan_from, previous, warnings)
+    repo_read_ok = repo_read_ok and scan.ok and rollover_ok
 
-    ledger.advance_cursor(
-        policy.ledger.safety_seconds,
-        scanned_through=now if repo_read_ok else None,
-        oldest_inflight=scan.oldest_inflight,
-    )
+    if repo_read_ok:
+        ledger.advance_cursor(
+            policy.ledger.safety_seconds,
+            scanned_through=now,
+            oldest_inflight=scan.oldest_inflight,
+        )
 
     idle_archbox, runners_ok = _idle_archbox_runners(client, policy, warnings)
 
     cursor_now = parse_ts(ledger.cursor) or month_start
+    if not repo_read_ok:
+        cursor_now = min(cursor, cursor_now)
     cursor_age_s = max(0.0, (now - cursor_now).total_seconds())
     staleness = staleness_for(cursor_age_s, policy)
 
-    reads = list(previous_state.get("reads") or [])[-1:]
+    reads = _read_window(previous_state.get("reads"), policy.circuit.trip_read_failures)
     reads.append(
         {
             "tick": format_ts(now),
@@ -316,8 +409,9 @@ def collect_facts(
         provider: _trailing_failures(reads, provider) for provider in PROVIDERS
     }
 
+    rolling = _rolling_ledger(ledger_dir, now, policy, ledger, previous)
     pressure = {
-        provider: ledger.median_latency_s(
+        provider: rolling.median_latency_s(
             provider, now, policy.margins.peak_window_minutes
         )
         for provider in PROVIDERS
@@ -330,6 +424,7 @@ def collect_facts(
         read_failures=read_failures,
         idle_archbox=idle_archbox,
         pressure=pressure,
+        rolling=rolling,
     )
 
     return Facts(
@@ -337,6 +432,8 @@ def collect_facts(
         month=month,
         month_start=month_start,
         ledger=ledger,
+        previous_ledger=previous,
+        rolling=rolling,
         provider_states=provider_states,
         staleness=staleness,
         cursor_age_s=cursor_age_s,
