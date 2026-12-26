@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,11 +15,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 def _raw_policy() -> dict:
     return tomllib.loads((ROOT / "policy.toml").read_text(encoding="utf-8"))
-
-
-@pytest.fixture
-def raw_policy() -> dict:
-    return _raw_policy()
 
 
 @pytest.fixture
@@ -81,7 +75,3 @@ def load_fixture(name: str) -> dict:
     import json
 
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
-
-
-def deep(value):
-    return copy.deepcopy(value)
