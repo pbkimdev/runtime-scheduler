@@ -331,7 +331,52 @@ def test_consecutive_failure_window_follows_policy(policy, tmp_path, threshold):
         assert facts.read_failures["github"] == min(n, threshold)
         client.state = {"reads": facts.reads}
     client.fail_repos = False
-    assert _collect(policy, tmp_path, client).read_failures["github"] == 0
+    recovered = _collect(policy, tmp_path, client, now="2026-09-11T18:10:00Z")
+    assert recovered.read_failures["github"] == 0
+
+
+def test_org_reconciliation_excludes_private_personal_names(policy, tmp_path):
+    class Personal(FakeClient):
+        def get_repo(self, owner, repo):
+            return {"full_name": f"{owner}/{repo}", "private": True}
+
+    policy = replace(policy, repos=replace(policy.repos, personal=("other/tools",)))
+    client = Personal(
+        repos=[
+            {"full_name": f"{policy.repos.org.upper()}/shared", "private": True},
+            {"full_name": f"{policy.repos.org}/tools", "private": False},
+        ]
+    )
+    facts = _collect(policy, tmp_path, client)
+    assert facts.private_repos == {"shared"}
+    assert "other/tools" in client.listed
+
+
+def test_older_unreadable_lookback_month_prevents_cursor_advance(policy, tmp_path):
+    policy = replace(policy, margins=replace(policy.margins, peak_lookback_days=60))
+    (tmp_path / "2026-07.json").write_text("{")
+    _write_ledger(tmp_path, "2026-09-10T02:00:00Z")
+    facts = _collect(policy, tmp_path, FakeClient())
+    assert facts.staleness == facts_mod.STALE
+    assert facts.ledger.cursor == "2026-09-10T02:00:00Z"
+    assert facts.read_failures["github"] == 1
+    assert any("2026-07" in s for s in facts.warnings)
+
+
+def test_rollover_counts_age_of_a_still_running_job(policy, tmp_path):
+    class Running(FakeClient):
+        def list_runs(self, owner, repo, created_since):
+            return [
+                {"id": 1, "created_at": "2026-09-29T21:00:00Z", "status": "in_progress"}
+            ]
+
+    _write_ledger(tmp_path, "2026-09-29T20:59:00Z")
+    client = Running(
+        repos=[{"full_name": f"{policy.repos.org}/example", "private": True}]
+    )
+    facts = _collect(policy, tmp_path, client, now="2026-10-01T00:05:00Z")
+    assert facts.staleness == facts_mod.STALE
+    assert facts.ledger.cursor == "2026-10-01T00:00:00Z"
 
 
 def test_no_archbox_inventory_without_recipient(policy, tmp_path):

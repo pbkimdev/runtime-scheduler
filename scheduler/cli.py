@@ -24,7 +24,6 @@ from . import publish as publish_mod
 from . import reconcile as reconcile_mod
 from . import watchdog as watchdog_mod
 from .github import GitHubClient, GitHubError
-from .ledger import parse_ts
 from .policy import PolicyError, load_policy
 
 EXIT_OK = 0
@@ -59,8 +58,11 @@ def _write_summary(text: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
         return
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(text)
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(text)
+    except OSError:
+        print("could not write step summary", file=sys.stderr)
 
 
 def _route_rows(decision) -> list[str]:
@@ -214,8 +216,8 @@ def ledger_commit_reason(facts, results, heartbeat_minutes: int) -> str:
         return "jobs"
     if results:
         return "reconciliation"
-    loaded = parse_ts(facts.ledger.loaded_cursor)
-    current = parse_ts(facts.ledger.cursor)
+    loaded = facts_mod.state_time(facts.ledger.loaded_cursor)
+    current = facts_mod.state_time(facts.ledger.cursor)
     if loaded is None or current is None:
         return "heartbeat"
     if current - loaded > timedelta(minutes=heartbeat_minutes):

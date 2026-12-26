@@ -141,18 +141,47 @@ def _req(table: Mapping[str, Any], key: str, where: str) -> Any:
     return table[key]
 
 
-def _capabilities(entry: Mapping[str, Any], name: str) -> tuple[str, ...]:
-    values = _req(entry, "capable", f"[families.{name}]")
-    if (
-        not isinstance(values, list)
-        or not values
-        or not all(isinstance(v, str) for v in values)
-        or len(set(values)) != len(values)
+def _strings(table: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
+    values = _req(table, key, where)
+    if not isinstance(values, list) or not all(
+        isinstance(v, str) and v.strip() for v in values
     ):
-        raise PolicyError(
-            f"[families.{name}]: capable must be a non-empty list of unique providers"
-        )
+        raise PolicyError(f"{where}: {key} must be a list of non-empty strings")
     return tuple(values)
+
+
+def _family(entry: Mapping[str, Any], name: str) -> Family:
+    where = f"[families.{name}]"
+    capable = _strings(entry, "capable", where)
+    if not capable or len(set(capable)) != len(capable):
+        raise PolicyError(
+            f"{where}: capable must be a non-empty list of unique providers"
+        )
+    unknown = set(capable) - set(PROVIDERS)
+    if unknown:
+        raise PolicyError(f"[families.{name}]: unknown providers {sorted(unknown)}")
+    labels = _req(entry, "labels", where)
+    if not isinstance(labels, Mapping) or not all(
+        isinstance(value, str) and value.strip() for value in labels.values()
+    ):
+        raise PolicyError(f"{where}: labels must map providers to non-empty strings")
+    default = _req(entry, "default_label", where)
+    if not isinstance(default, str) or not default.strip():
+        raise PolicyError(f"{where}: default_label must be a non-empty string")
+    missing = set(capable) - set(labels)
+    if missing:
+        raise PolicyError(f"[families.{name}.labels]: no label for {sorted(missing)}")
+    slots = _req(entry, "route_slots", where)
+    expected = len(ROUTE_VARIABLES[name])
+    if type(slots) is not int or slots != expected:
+        raise PolicyError(f"[families.{name}]: route_slots must equal {expected}")
+    return Family(
+        name=name,
+        capable=capable,
+        route_slots=slots,
+        default_label=default,
+        labels=MappingProxyType(dict(labels)),
+    )
 
 
 def _boolean(table: Mapping[str, Any], key: str, where: str) -> bool:
@@ -241,11 +270,10 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
     recon_raw = _req(raw, "reconciliation", where)
     rescue_raw = _req(raw, "rescue", where)
 
-    tiebreak = tuple(_req(allocation, "tiebreak", "[allocation]"))
-    if set(tiebreak) != set(PROVIDERS):
+    tiebreak = _strings(allocation, "tiebreak", "[allocation]")
+    if len(tiebreak) != len(PROVIDERS) or set(tiebreak) != set(PROVIDERS):
         raise PolicyError(
-            f"[allocation]: tiebreak must name every provider {PROVIDERS}, "
-            f"got {tiebreak}"
+            f"[allocation]: tiebreak must name {PROVIDERS} exactly once, got {tiebreak}"
         )
 
     providers: dict[str, Provider] = {}
@@ -262,30 +290,9 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
         reserves[name] = _fraction(reserves_raw, name, "[reserves]")
     reserves["archbox"] = 0.0
 
-    families: dict[str, Family] = {}
-    for name in FAMILIES:
-        entry = _req(families_raw, name, "[families]")
-        capable = _capabilities(entry, name)
-        unknown = set(capable) - set(PROVIDERS)
-        if unknown:
-            raise PolicyError(f"[families.{name}]: unknown providers {sorted(unknown)}")
-        labels = dict(_req(entry, "labels", f"[families.{name}]"))
-        missing = set(capable) - set(labels)
-        if missing:
-            raise PolicyError(
-                f"[families.{name}.labels]: no label for {sorted(missing)}"
-            )
-        slots = _req(entry, "route_slots", f"[families.{name}]")
-        expected = len(ROUTE_VARIABLES[name])
-        if type(slots) is not int or slots != expected:
-            raise PolicyError(f"[families.{name}]: route_slots must equal {expected}")
-        families[name] = Family(
-            name=name,
-            capable=capable,
-            route_slots=slots,
-            default_label=str(_req(entry, "default_label", f"[families.{name}]")),
-            labels=MappingProxyType(labels),
-        )
+    families = {
+        name: _family(_req(families_raw, name, "[families]"), name) for name in FAMILIES
+    }
 
     if "archbox" not in families["linux"].labels and any(
         "archbox" in family.capable for family in families.values()
@@ -298,7 +305,9 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
 
     return Policy(
         epoch_minutes=_integer(epoch, "minutes", "[epoch]", minimum=1),
-        route_expiry_epochs=_integer(epoch, "route_expiry_epochs", "[epoch]"),
+        route_expiry_epochs=_integer(
+            epoch, "route_expiry_epochs", "[epoch]", minimum=1
+        ),
         band_percentage_points=_number(
             allocation, "band_percentage_points", "[allocation]"
         ),
@@ -353,15 +362,19 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
             org=str(_req(repos_raw, "org", "[repos]")),
             scan=scan,
             personal_owner=str(_req(repos_raw, "personal_owner", "[repos]")),
-            personal=tuple(_req(repos_raw, "personal", "[repos]")),
+            personal=_strings(repos_raw, "personal", "[repos]"),
         ),
         ledger=LedgerPolicy(
-            overlap_minutes=_integer(ledger_raw, "overlap_minutes", "[ledger]"),
-            safety_seconds=_integer(ledger_raw, "safety_seconds", "[ledger]"),
-            commit_heartbeat_minutes=_integer(
-                ledger_raw, "commit_heartbeat_minutes", "[ledger]"
+            overlap_minutes=_integer(
+                ledger_raw, "overlap_minutes", "[ledger]", minimum=0
             ),
-            exclude_repos=tuple(_req(ledger_raw, "exclude_repos", "[ledger]")),
+            safety_seconds=_integer(
+                ledger_raw, "safety_seconds", "[ledger]", minimum=0
+            ),
+            commit_heartbeat_minutes=_integer(
+                ledger_raw, "commit_heartbeat_minutes", "[ledger]", minimum=0
+            ),
+            exclude_repos=_strings(ledger_raw, "exclude_repos", "[ledger]"),
         ),
         watchdog_max_state_age_epochs=_integer(
             watchdog_raw, "max_state_age_epochs", "[watchdog]"
@@ -384,7 +397,9 @@ def parse_policy(raw: Mapping[str, Any], where: str = "policy") -> Policy:
             }
         ),
         reconciliation=Reconciliation(
-            hour_utc=_integer(recon_raw, "hour_utc", "[reconciliation]"),
+            hour_utc=_integer(
+                recon_raw, "hour_utc", "[reconciliation]", minimum=0, maximum=23
+            ),
             drift_alert_fraction=_fraction(
                 recon_raw,
                 "drift_alert_fraction",

@@ -8,8 +8,10 @@ allocation (E15), and committed to private storage.
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
+import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -301,7 +303,30 @@ class MonthLedger:
     def write(self, ledger_dir: Path | str) -> Path:
         path = self.path_for(ledger_dir, self.month)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path.write_text(self.dumps(), encoding="utf-8")
+        contents = self.dumps()
+        staging = None
+        created = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
+            ) as handle:
+                staging = Path(handle.name)
+                created = os.fstat(handle.fileno())
+                handle.write(contents)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not os.path.samestat(staging.lstat(), created):
+                raise OSError("ledger staging file changed")
+            os.replace(staging, path)
+        except BaseException:
+            if staging is not None and created is not None:
+                try:
+                    current = staging.lstat()
+                except FileNotFoundError:
+                    current = None
+                if current is not None and os.path.samestat(current, created):
+                    staging.unlink()
+            raise
         return path
 
     # ---- accumulation ---------------------------------------------------
@@ -449,7 +474,8 @@ class MonthLedger:
         points = sorted(
             (completed, record.native)
             for record in self.jobs.values()
-            if record.provider == provider and (completed := record.completed) >= floor
+            if record.provider == provider
+            and floor <= (completed := record.completed) <= now
         )
         if not points:
             return 0.0

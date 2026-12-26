@@ -283,6 +283,7 @@ def test_peak30_filters_records_and_keeps_fractional_additions_in_order(
             make_record(key="b", completed_at="2026-09-11T17:00:00Z", native=0.2),
             make_record(key="a", completed_at="2026-09-11T17:00:00Z", native=0.1),
             make_record(key="old", completed_at="2026-08-12T17:59:59Z", native=99.0),
+            make_record(key="future", completed_at="2026-09-11T18:00:01Z", native=99.0),
             make_record(
                 key="other",
                 provider="archbox",
@@ -294,6 +295,40 @@ def test_peak30_filters_records_and_keeps_fractional_additions_in_order(
     )
     observed = ledger.peak30("github", now, window_minutes, lookback_days)
     assert observed.hex() == expected.hex()
+
+
+def test_failed_ledger_replace_preserves_last_month_file(tmp_path, monkeypatch):
+    import os
+
+    ledger = led.MonthLedger(month="2026-09", cursor="2026-09-01T00:00:00Z")
+    saved = ledger.write(tmp_path)
+    before = saved.read_bytes()
+    ledger.cursor = "2026-09-01T12:00:00Z"
+
+    def fail(source, target):
+        assert target == saved and saved.read_bytes() == before
+        assert source.parent == saved.parent
+        assert source.read_text() == ledger.dumps()
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            ledger.write(tmp_path)
+    assert saved.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [saved]
+    assert ledger.write(tmp_path).read_text() == ledger.dumps()
+    assert saved.stat().st_mode & 0o077 == 0
+
+
+def test_ledger_write_refuses_redirected_month(tmp_path):
+    target = tmp_path / "existing"
+    target.write_text("unchanged")
+    ledger = led.MonthLedger(month="2026-09", cursor="2026-09-01T00:00:00Z")
+    ledger.path_for(tmp_path, ledger.month).symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        ledger.write(tmp_path)
+    assert target.read_text() == "unchanged"
 
 
 def test_peak30_uses_exclusive_end_and_can_retry_after_bad_timestamp():

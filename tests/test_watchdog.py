@@ -59,7 +59,9 @@ def test_a_fresh_state_leaves_every_variable_alone(policy):
 def test_an_expired_state_resets_routes_and_exits_red(policy):
     client = FakeClient(
         {
-            "RUNTIME_STATE": json.dumps({"expires_at": "2026-09-11T16:00:00Z"}),
+            "RUNTIME_STATE": json.dumps(
+                {"expires_at": "2026-09-11T16:00:00Z", "jobs_added": 7}
+            ),
             "RUNTIME_ROUTE_LINUX_1": "archbox-linux-x64",
             "RUNTIME_ROUTE_LINUX_2": "ubuntu-latest",
             "RUNTIME_ROUTE_MACOS_1": "blacksmith-6vcpu-macos-latest",
@@ -72,9 +74,10 @@ def test_an_expired_state_resets_routes_and_exits_red(policy):
     written = dict(client.writes)
     assert written["RUNTIME_ROUTE_LINUX_1"] == "ubuntu-latest"
     assert written["RUNTIME_ROUTE_MACOS_1"] == "macos-latest"
-    # The state is rewritten last, merged over the old one.
     assert client.writes[-1][0] == "RUNTIME_STATE"
-    assert json.loads(client.writes[-1][1])["status"] == wd.RESET_STATUS
+    state = json.loads(client.writes[-1][1])
+    assert state["status"] == wd.RESET_STATUS
+    assert state["jobs_added"] == 7
 
 
 def test_a_reset_exits_red_even_when_no_route_moved(policy):

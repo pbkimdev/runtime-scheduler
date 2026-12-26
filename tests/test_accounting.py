@@ -88,7 +88,9 @@ if test -n "${GITHUB_STEP_SUMMARY:-}"; then
 fi
 echo synthetic-private-detail > "$6/2026-09.json"
 echo synthetic-private-detail > "$6/other.txt"
-echo "ledger_changed=${CHANGED:-true}" >> "$GITHUB_OUTPUT"
+if test -z "${OMIT:-}"; then
+  echo "ledger_changed=${CHANGED:-true}" >> "$GITHUB_OUTPUT"
+fi
 exit "${RESULT:-0}"
 """
     )
@@ -142,6 +144,7 @@ def test_quiet_tick_and_missing_result(accounting):
     run, git, remote = accounting
     before = git("-C", remote, "rev-parse", "HEAD")
     assert run(CHANGED="false") == 0
+    assert run(OMIT="1") == 1
     assert run(CHANGED="invalid") != 0
     assert git("-C", remote, "rev-parse", "HEAD") == before
 
@@ -169,4 +172,9 @@ def test_ignored_new_month_cannot_disappear_silently(accounting, tmp_path):
         "[core]\n  excludesFile = " + str(tmp_path / "exclude") + "\n"
     )
     (tmp_path / "exclude").write_text("*.json\n")
-    assert run() != 0
+    before = git("-C", remote, "rev-parse", "HEAD")
+    assert run() == 1
+    assert git("-C", remote, "rev-parse", "HEAD") == before
+    (tmp_path / "exclude").write_text("")
+    assert run() == 0
+    assert git("-C", remote, "rev-parse", "HEAD") != before

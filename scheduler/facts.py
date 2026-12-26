@@ -311,20 +311,26 @@ def _rolling_ledger(
     policy: Policy,
     ledger: MonthLedger,
     previous: MonthLedger | None,
-) -> MonthLedger:
+    warnings: list[str],
+) -> tuple[MonthLedger, bool]:
     # Calendar months reset spending. Latency, peak and circuit windows can span them.
     cutoff = month_key(now - timedelta(days=policy.margins.peak_lookback_days))
     before = month_key(month_bounds(now)[0] - timedelta(days=1))
     jobs = previous.jobs.copy() if previous else {}
+    complete = True
     if cutoff < before:
         for path in Path(directory).glob("????-??.json"):
             if cutoff <= path.stem < before:
-                start = datetime.fromisoformat(path.stem + "-01T00:00:00Z")
-                jobs.update(MonthLedger.load(directory, path.stem, start).jobs)
+                try:
+                    start = datetime.fromisoformat(path.stem + "-01T00:00:00Z")
+                    jobs.update(MonthLedger.load(directory, path.stem, start).jobs)
+                except (OSError, ValueError, TypeError, KeyError):
+                    complete = False
+                    warnings.append(f"lookback ledger {path.stem} unreadable")
     if not jobs:
-        return ledger
+        return ledger, complete
     jobs.update(ledger.jobs)
-    return MonthLedger(month=ledger.month, cursor=ledger.cursor, jobs=jobs)
+    return MonthLedger(month=ledger.month, cursor=ledger.cursor, jobs=jobs), complete
 
 
 def _read_window(raw: object, threshold: int) -> list[dict]:
@@ -377,7 +383,10 @@ def collect_facts(
 
     repos, repo_read_ok = _enumerate_repos(client, policy, warnings)
     scan = _scan_repos(client, policy, ledger, repos, scan_from, previous, warnings)
-    repo_read_ok = repo_read_ok and scan.ok and rollover_ok
+    rolling, lookback_ok = _rolling_ledger(
+        ledger_dir, now, policy, ledger, previous, warnings
+    )
+    repo_read_ok = repo_read_ok and scan.ok and rollover_ok and lookback_ok
 
     if repo_read_ok:
         ledger.advance_cursor(
@@ -389,6 +398,8 @@ def collect_facts(
     idle_archbox, runners_ok = _idle_archbox_runners(client, policy, warnings)
 
     cursor_now = parse_ts(ledger.cursor) or month_start
+    if scan.oldest_inflight is not None and scan.oldest_inflight < month_start:
+        cursor_now = min(cursor_now, scan.oldest_inflight)
     if not repo_read_ok:
         cursor_now = min(cursor, cursor_now)
     cursor_age_s = max(0.0, (now - cursor_now).total_seconds())
@@ -409,7 +420,6 @@ def collect_facts(
         provider: _trailing_failures(reads, provider) for provider in PROVIDERS
     }
 
-    rolling = _rolling_ledger(ledger_dir, now, policy, ledger, previous)
     pressure = {
         provider: rolling.median_latency_s(
             provider, now, policy.margins.peak_window_minutes
@@ -443,7 +453,10 @@ def collect_facts(
         warnings=warnings,
         repos_scanned=len(repos),
         private_repos={
-            full_name.split("/", 1)[1] for full_name, private in repos if private
+            full_name.split("/", 1)[1]
+            for full_name, private in repos
+            if private
+            and full_name.casefold().startswith(f"{policy.repos.org.casefold()}/")
         },
         runs_scanned=scan.runs_scanned,
         jobs_added=scan.jobs_added,
