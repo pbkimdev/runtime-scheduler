@@ -266,6 +266,50 @@ def test_peak30_is_the_worst_thirty_minute_window():
     assert ledger.peak30("github", at("2026-09-11T18:00:00Z"), 30, 30) == 84.0
 
 
+@pytest.mark.parametrize(
+    ("window_minutes", "lookback_days", "expected"),
+    [(30, 30, 0.1 + 0.2 + 0.3), (0, 30, 0.0), (-1, 30, 0.0), (30, -1, 0.0)],
+)
+def test_peak30_filters_records_and_keeps_fractional_additions_in_order(
+    window_minutes, lookback_days, expected
+):
+    now = at("2026-09-11T18:00:00Z")
+    ledger = ledger_with(
+        [
+            make_record(key="c", completed_at="2026-09-11T17:29:59Z", native=0.3),
+            make_record(key="d", completed_at="2026-09-11T17:30:00Z", native=0.0),
+            make_record(key="b", completed_at="2026-09-11T17:00:00Z", native=0.2),
+            make_record(key="a", completed_at="2026-09-11T17:00:00Z", native=0.1),
+            make_record(key="old", completed_at="2026-08-12T17:59:59Z", native=99.0),
+            make_record(
+                key="other",
+                provider="archbox",
+                completed_at="2026-09-11T17:00:00Z",
+                native=99.0,
+            ),
+        ],
+        cursor=now,
+    )
+    observed = ledger.peak30("github", now, window_minutes, lookback_days)
+    assert observed.hex() == expected.hex()
+
+
+def test_peak30_uses_exclusive_end_and_can_retry_after_bad_timestamp():
+    now = at("2026-09-11T18:00:00Z")
+    ledger = ledger_with(
+        [
+            make_record(key="b", completed_at="2026-09-11T17:30:00Z", native=4),
+            make_record(key="a", completed_at="2026-09-11T17:00:00Z", native=3),
+            make_record(key="bad", completed_at="invalid"),
+        ],
+        cursor=now,
+    )
+    with pytest.raises(ValueError):
+        ledger.peak30("github", now, 30, 30)
+    del ledger.jobs["bad"]
+    assert ledger.peak30("github", now, 30, 30) == 4.0
+
+
 def test_median_start_latency_over_the_rolling_window():
     ledger = ledger_with(
         [

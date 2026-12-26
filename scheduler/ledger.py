@@ -422,19 +422,22 @@ class MonthLedger:
         """Max native units in any window_minutes window over the lookback."""
         floor = now - timedelta(days=lookback_days)
         points = sorted(
-            (record.completed, record.native)
+            (completed, record.native)
             for record in self.jobs.values()
-            if record.provider == provider and record.completed >= floor
+            if record.provider == provider and (completed := record.completed) >= floor
         )
         if not points:
             return 0.0
         window = timedelta(minutes=window_minutes)
         peak = 0.0
+        # The right edge only moves forward. Sum each window in its original order.
+        end = 0
         for index, (start, _) in enumerate(points):
+            end = max(end, index)
+            while end < len(points) and points[end][0] - start < window:
+                end += 1
             total = 0.0
-            for stamp, native in points[index:]:
-                if stamp - start >= window:
-                    break
+            for _, native in points[index:end]:
                 total += native
             peak = max(peak, total)
         return peak
